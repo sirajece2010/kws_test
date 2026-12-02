@@ -61,7 +61,7 @@ const userAccessTokens = new Map();         // userId -> accessToken
 const userSessionCookies = new Map();       // userId -> { client_info, bkd_ref }
 const pendingOrders = new Map();            // userId -> Set of pending order keys (symbol_action)
 const instrumentsMap = {};                  // tradingsymbol -> instrument info
-let SELL_SL_PERCENT = 1.5;                  // Stop Loss percentage for SELL positions (150% of avg price)
+let SELL_SL_PERCENT = 2.0;                  // Stop Loss percentage for SELL positions (200% of avg price)
 let BUY_SL_PERCENT = 0.80;                  // Stop Loss percentage for BUY positions (33% of avg price)
 const casSymbolsFile = path.join(__dirname, 'cas_symbols.json');
 const casScript = path.join(__dirname, 'CAS_logic.py');
@@ -830,7 +830,8 @@ app.post('/api/devices/:id/addmore', async (req, res, next) => {
       return res.status(400).json({ error: 'lots must be a valid number string' });
     }
     const quant = Number(lots.trim()) * Number(lot_size);
-    const ret = await createOrderPayload(userId, type, symbol, quant, price);
+    const payload = await createOrderPayload(userId, type, symbol, quant, price);
+    const ret = await place_order(userId, payload);
 
     if (!ret.status || ret.status === false) {
         return res.status(ret.code).json({ error: 'Failed to create order payload: '+JSON.stringify(ret), details: ret.error || ret.details });
@@ -859,7 +860,8 @@ app.post('/api/devices/:id/exit', async (req, res, next) => {
     console.log('Request body:', JSON.stringify(req.body));
     const exitType = Number(quantity) < 0 ? "BUY" : "SELL";
     console.log('Inverted type for release:', exitType);
-    const ret = await createOrderPayload(userId, exitType, symbol, quant, price, ordertype);
+    const payload = await createOrderPayload(userId, exitType, symbol, quant, price, ordertype);
+    const ret = await place_order(userId, payload);
 
     if (!ret.status || ret.status === false) {
         return res.status(ret.code).json({ error: 'Failed to create order payload: '+JSON.stringify(ret), details: ret.error || ret.details });
@@ -955,7 +957,8 @@ setInterval(async () => {
           // console.log(`Position details:`, JSON.stringify(position)); // <-- debug log
 
           try {
-            const ret = await createOrderPayload(userId, exitType, position.symbol, exitQuantity, LTP);
+            const payload = await createOrderPayload(userId, exitType, position.symbol, exitQuantity, LTP);
+            const ret = await place_order(userId, payload);
 
             if (ret && ret.status) {
               console.log(`Successfully auto-exited ${position.symbol}`);
@@ -981,7 +984,6 @@ async function createOrderPayload(userId, action, symbol, quantity, price, order
     "quantity":quantity,"price":price,"trigger_price":price,"product":"NRML","validity":"DAY"}
   let basket_info = await createBasket(userId, trades); // <-- ensure basket is created before placing orders
   
-  const callbackUrl = `https://oxide.sensibull.com/v1/pluto/pbp/order/place/1/${basket_info.basket_order_id}`; // <-- real trading endpoint here 1 is a broker_id for zerodha.
   const accessToken = getUserAccessToken(userId);
 
   if (!accessToken) {
@@ -1006,33 +1008,39 @@ async function createOrderPayload(userId, action, symbol, quantity, price, order
   };
   // console.log('Placing order with payload:', JSON.stringify(payload)); // <-- debug log
 
-    try {
-      const resp = await fetch(callbackUrl, {
-        method: 'POST',
-        headers: sensibullHeaders(accessToken, userId),
-        body: JSON.stringify(payload),
-      });
-      ////////////////////// Debugging info //////////////////////
-      const cloned = resp.clone();
-      const respText = await cloned.text().catch(() => '<unreadable>');
-      /* console.log(' createOrder Upstream response:', {
-        status: resp.status,
-        statusText: resp.statusText,
-        headers: Object.fromEntries(resp.headers.entries ? resp.headers.entries() : []),
-        body: respText
-      }); */
-      ////////////////////////////////////////////////////////////
-      if (!resp.ok) {
-        const text = await resp.text().catch(() => '<unreadable>');
-        return { status: false, error: respText, code: resp.status };
-      }
-      const respJson = await resp.json().catch(() => null);
-      //console.log(JSON.stringify({ status: true, response: respJson }));
-      return { status: true, response: respJson };
-    } catch (e) {
-      console.log(JSON.stringify({ error: 'Failed to contact upstream service', message: e.message }));
-      return { status: false, error: e.message };
+  return payload
+}
+
+async function place_order(userId, payload) {
+  try {
+    const accessToken = getUserAccessToken(userId);
+    const callbackUrl = `https://oxide.sensibull.com/v1/pluto/pbp/order/place/1/${payload.basket_id}`; // <-- real trading endpoint here 1 is a broker_id for zerodha.
+    const resp = await fetch(callbackUrl, {
+      method: 'POST',
+      headers: sensibullHeaders(accessToken, userId),
+      body: JSON.stringify(payload),
+    });
+    ////////////////////// Debugging info //////////////////////
+    const cloned = resp.clone();
+    const respText = await cloned.text().catch(() => '<unreadable>');
+    /* console.log(' createOrder Upstream response:', {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers: Object.fromEntries(resp.headers.entries ? resp.headers.entries() : []),
+      body: respText
+    }); */
+    ////////////////////////////////////////////////////////////
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '<unreadable>');
+      return { status: false, error: respText, code: resp.status };
     }
+    const respJson = await resp.json().catch(() => null);
+    //console.log(JSON.stringify({ status: true, response: respJson }));
+    return { status: true, response: respJson };
+  } catch (e) {
+    console.log(JSON.stringify({ error: 'Failed to contact upstream service', message: e.message }));
+    return { status: false, error: e.message };
+  }
 }
 
 async function createBasket(userId, trades) {
